@@ -1,0 +1,111 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: opp-service-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: opportunity_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d opportunity_db"]
+      interval: 3s
+      timeout: 3s
+      retries: 5
+
+  analyzer:
+    build:
+      context: .
+      dockerfile: analyzer/Dockerfile
+    container_name: opp-service-analyzer
+    restart: unless-stopped
+    environment:
+      ANALYZER_MIN_DELAY_MS: 500
+      ANALYZER_MAX_DELAY_MS: 1500
+      ANALYZER_FAILURE_RATE: 0.0
+    ports:
+      - "8001:8001"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8001/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: opp-service-api
+    restart: unless-stopped
+    environment:
+      APP_NAME: "Opportunity Analysis Service"
+      APP_ENV: "production"
+      LOG_LEVEL: "INFO"
+      # Switch mode between 'broken' (connection starvation) and 'fixed' (scoped DB sessions)
+      IMPLEMENTATION_MODE: ${IMPLEMENTATION_MODE:-broken}
+      DATABASE_URL: "postgresql+asyncpg://postgres:postgres@postgres:5432/opportunity_db"
+      DB_POOL_SIZE: 5
+      DB_MAX_OVERFLOW: 0
+      DB_POOL_TIMEOUT: 5.0
+      ANALYZER_URL: "http://analyzer:8001"
+      ANALYZER_TIMEOUT_SECONDS: 10.0
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      analyzer:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8000/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  prometheus:
+    image: prom/prometheus:v2.50.0
+    container_name: opp-service-prometheus
+    restart: unless-stopped
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+    depends_on:
+      - api
+
+  grafana:
+    image: grafana/grafana:10.3.3
+    container_name: opp-service-grafana
+    restart: unless-stopped
+    environment:
+      - GF_SECURITY_ALLOW_EMBEDDING=true
+      - GF_AUTH_ANONYMOUS_ENABLED=true
+      - GF_AUTH_ANONYMOUS_ORG_ROLE=Admin
+      - GF_AUTH_DISABLE_LOGIN_FORM=true
+    volumes:
+      - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./grafana/dashboards:/etc/grafana/dashboards:ro
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+
+  k6:
+    image: grafana/k6:0.49.0
+    container_name: opp-service-k6
+    profiles: ["testing"]
+    volumes:
+      - ./load-tests:/load-tests:ro
+    environment:
+      - TARGET_URL=http://api:8000/analyze
+    entrypoint: ["k6", "run", "/load-tests/load_test.js"]
+    depends_on:
+      - api
+
+volumes:
+  postgres_data:
